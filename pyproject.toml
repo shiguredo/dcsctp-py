@@ -2,14 +2,19 @@
 name = "dcsctp"
 version = "0.1.0"
 description = "Python bindings for dcsctp (SCTP implementation for WebRTC Data Channels)"
-requires-python = ">=3.12"
+readme = "README.md"
+requires-python = ">=3.14"
+license = "Apache-2.0"
+license-files = ["LICENSE", "THIRD_PARTY_LICENSES.md"]
 authors = [{ name = "Shiguredo Inc." }]
 classifiers = [
-  "Programming Language :: Python :: 3.12",
-  "Programming Language :: Python :: 3.13",
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3 :: Only",
   "Programming Language :: Python :: 3.14",
+  "Programming Language :: Python :: 3.15",
   "Programming Language :: Python :: Free Threading :: 2 - Beta",
   "Programming Language :: Python :: Implementation :: CPython",
+  "Programming Language :: Rust",
 ]
 dependencies = []
 
@@ -36,7 +41,7 @@ testpaths = ["tests"]
 
 [tool.ruff]
 line-length = 100
-target-version = "py312"
+target-version = "py314"
 # 自動生成された .pyi は formatter / linter の対象外にする
 exclude = ["python/dcsctp/_core.pyi"]
 

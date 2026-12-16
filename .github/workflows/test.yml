@@ -11,15 +11,31 @@ permissions:
 jobs:
   check:
     # Rust (maturin) で拡張モジュールをビルドする必要があり、ubuntu-slim には
-    # Rust が入っていないため ubuntu-24.04 を使う
-    runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    # Rust が入っていないため ubuntu-26.04 を使う
+    strategy:
+      fail-fast: false
+      matrix:
+        platform:
+          - name: ubuntu-26.04_x86_64
+            runs_on: ubuntu-26.04
+          - name: ubuntu-26.04_arm64
+            runs_on: ubuntu-26.04-arm
+        python_version:
+          - "3.14"
+          - "3.14t"
+          - "3.15"
+          - "3.15t"
+    name: check (${{ matrix.platform.name }}, Python ${{ matrix.python_version }})
+    runs-on: ${{ matrix.platform.runs_on }}
+    # prek の hook 環境準備 (初回や cache miss) と Python のダウンロード、
+    # PyO3 拡張のビルドを見込んで余裕を持たせる
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
-          python-version: "3.14"
+          python-version: ${{ matrix.python_version }}
 
       # prek.toml のフック (ruff / ty / cargo fmt / cargo clippy / pytest) を実行する。
       # pytest は uv run 経由で maturin が拡張モジュールをビルドする

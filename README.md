@@ -1,8 +1,47 @@
 # dcsctp-py
 
-[dcsctp](https://github.com/webrtc/dcsctp) の Python バインディングです。
+[![PyPI](https://img.shields.io/pypi/v/dcsctp)](https://pypi.org/project/dcsctp/)
+[![image](https://img.shields.io/pypi/pyversions/dcsctp.svg)](https://pypi.python.org/pypi/dcsctp)
+[![License](https://img.shields.io/badge/License-Apache%202.0-blue.svg)](https://opensource.org/licenses/Apache-2.0)
+[![Actions status](https://github.com/shiguredo/dcsctp-py/workflows/test/badge.svg)](https://github.com/shiguredo/dcsctp-py/actions)
+[![Discord](https://img.shields.io/badge/Discord-%235865F2.svg?logo=discord&logoColor=white)](https://discord.gg/shiguredo)
 
-dcsctp は WebRTC Data Channel 向けの SCTP 実装です。dcsctp-py は asyncio API と、SCTP パケットをバイト列で入出力する Sans I/O API、パケットやチャンクを低レイヤーで解析するテスト用 API を提供します。
+## About Shiguredo's open source software
+
+We will not respond to PRs or issues that have not been discussed on Discord. Also, Discord is only available in Japanese.
+
+Please read <https://github.com/shiguredo/oss/blob/master/README.en.md> before use.
+
+## 時雨堂のオープンソースソフトウェアについて
+
+利用前に <https://github.com/shiguredo/oss> をお読みください。
+
+## dcsctp-py について
+
+[dcsctp](https://github.com/webrtc/dcsctp) の Python バインディングです。dcsctp は [SCTP](https://datatracker.ietf.org/doc/html/rfc9260) を [WebRTC Data Channels](https://datatracker.ietf.org/doc/html/rfc8831) 向けに実装したライブラリです。
+
+dcsctp-py は asyncio API と、SCTP パケットをバイト列で入出力する Sans I/O API、パケットやチャンクを低レイヤーで解析するテスト用 API を提供します。テスト用途に合わせて、`Socket` の全機能、ハンドオーバー状態の参照と変更、生パケットの送受信も Python から直接扱えます。
+
+## 特徴
+
+- [dcsctp](https://github.com/webrtc/dcsctp) の Python バインディング
+  - [PyO3](https://github.com/PyO3/pyo3) を利用しています
+  - [maturin](https://github.com/PyO3/maturin) を利用してビルドしています
+- 二層 API 設計
+  - Sans I/O API: 仮想時刻の進行とパケットの入出力を利用者が制御する低レベル API
+  - asyncio API: UDP 上ですぐに使えるクライアント / サーバー実装
+- テスト用途の低レベル API
+  - 任意の SCTP パケットを注入できる `Socket.handle_input()` と `poll_event()`
+  - メッセージごとの失敗理由を受け取れる `send_many()` (`BatchSendError` / `SendErrorKind`)
+  - ハンドオーバー状態の参照、変更、復元を提供する `HandoverState` と `HandoverReadiness`
+  - asyncio API から内部の `Socket` へ到達でき、生パケットの観測と送信が可能
+  - SCTP パケット、チャンク、パラメータ、エラー原因を組み立てて解析できる `Packet` などのコーデック
+- dcsctp の `Metrics` と `Options` の全項目を公開
+- 部分信頼性 (RFC 3758)、ストリームリセット (RFC 6525)、メッセージインターリービング (RFC 8260)、zero checksum (RFC 9653) に対応
+- Python [Free-Threading](https://docs.python.org/3/howto/free-threading-python.html) 対応
+  - [PEP 703 – Making the Global Interpreter Lock Optional in CPython \| peps\.python\.org](https://peps.python.org/pep-0703/)
+  - [Python Free\-Threading Guide](https://py-free-threading.github.io/)
+  - `Socket` はスレッド間で共有できないため、作成したスレッドから利用する
 
 ## インストール
 
@@ -14,6 +53,10 @@ uv add dcsctp
 
 ### asyncio
 
+`dcsctp.Client` と `dcsctp.Server` を使うと、UDP 上で SCTP アソシエーションを確立できます。
+
+#### クライアント
+
 ```python
 import asyncio
 
@@ -21,22 +64,33 @@ import dcsctp
 
 
 async def main() -> None:
-    server = dcsctp.Server("127.0.0.1", 0)
+    async with dcsctp.Client("127.0.0.1", 5000) as client:
+        await client.send(stream_id=1, ppid=53, payload=b"hello")
+        message = await client.recv(timeout=5.0)
+        print(f"受信: {message.payload}")
 
+
+asyncio.run(main())
+```
+
+#### サーバー
+
+```python
+import asyncio
+
+import dcsctp
+
+
+async def main() -> None:
+    server = dcsctp.Server("127.0.0.1", 5000)
     connections: asyncio.Queue[dcsctp.Connection] = asyncio.Queue()
     server.on_connection(connections.put_nowait)
 
     async with server:
-        async with dcsctp.Client("127.0.0.1", server.port) as client:
-            await client.send(stream_id=1, ppid=53, payload=b"hello")
-
-            connection = await connections.get()
-            message = await connection.recv()
-            print(f"受信: {message.payload}")
-
-            await connection.send(stream_id=1, ppid=53, payload=b"world")
-            reply = await client.recv()
-            print(f"受信: {reply.payload}")
+        connection = await connections.get()
+        message = await connection.recv(timeout=5.0)
+        print(f"受信: {message.payload}")
+        await connection.send(stream_id=1, ppid=53, payload=b"world")
 
 
 asyncio.run(main())
@@ -104,16 +158,42 @@ connection.drive()
 
 `dcsctp.Packet`、`Chunk`、`Parameter`、`ErrorCause` を使うと、SCTP パケットをバイトレベルで組み立てて解析できます。`Socket.handle_input()` へ注入すれば、dcsctp のパーサーや状態機械へ任意のパケットを入力できます。
 
-## 開発
+## Python
+
+- 3.15
+- 3.15t
+- 3.14
+- 3.14t
+
+## プラットフォーム
+
+- Ubuntu 26.04 LTS x86_64
+- Ubuntu 26.04 LTS arm64
+
+## リリースビルド
+
+```bash
+uv build
+```
+
+## 開発ビルド
 
 ```bash
 uv sync
 uv run maturin develop
-uv run pytest
-
-# git フック (ruff / ty / cargo fmt / cargo clippy / pytest) を導入する
-prek install --prepare-hooks
 ```
+
+git フック (ruff / ty / cargo fmt / cargo clippy / pytest) を導入する場合は、`prek install --prepare-hooks` を実行します。
+
+## テスト
+
+```bash
+uv run pytest
+```
+
+## 第三者ライセンス
+
+本プロジェクトは [dcsctp](https://github.com/webrtc/dcsctp) を静的リンクしています。ライセンス全文は [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md) を参照してください。
 
 ## ライセンス
 
