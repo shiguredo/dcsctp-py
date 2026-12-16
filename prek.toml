@@ -19,10 +19,10 @@ hooks = [
 ]
 
 # tombi: TOML のフォーマッタ・リンタ
-# rev は prek auto-update で更新する
+# rev は prek update で更新する
 [[repos]]
 repo = "https://github.com/tombi-toml/tombi-pre-commit"
-rev = "v1.5.2"
+rev = "v1.12.0"
 hooks = [
   # 自動生成される lock ファイルは tombi の対象外にする
   { id = "tombi-lint", exclude = { glob = ["uv.lock", "Cargo.lock"] } },
@@ -30,10 +30,10 @@ hooks = [
 ]
 
 # astral-sh/ruff-pre-commit: ruff の公式フック
-# rev は prek auto-update で更新する
+# rev は prek update で更新する
 [[repos]]
 repo = "https://github.com/astral-sh/ruff-pre-commit"
-rev = "v0.16.6"
+rev = "v0.17.7"
 
 # ruff format: フォーマッタ
 [[repos.hooks]]
@@ -50,7 +50,7 @@ priority = 10
 # --isolated で uv.lock / .venv を変更せずに実行する
 [[repos]]
 repo = "https://github.com/astral-sh/ty-pre-commit"
-rev = "v0.0.78"
+rev = "v1.4.0"
 hooks = [
   { id = "ty", args = ["--isolated"], priority = 20 },
 ]

@@ -209,7 +209,7 @@ class Chunk:
     """
 
     # サブクラスが持つチャンク種別。基底クラスでは未定義
-    _CHUNK_TYPE: ClassVar[ChunkType | None] = None
+    _CHUNK_TYPE: ClassVar[ChunkType]
 
     def __init__(self, chunk_type: int, value: bytes = b"", flags: int = 0) -> None:
         self.chunk_type = chunk_type
