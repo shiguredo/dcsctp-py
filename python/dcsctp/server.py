@@ -45,6 +45,8 @@ class Server:
         self._transport: asyncio.DatagramTransport | None = None
         self._connections: dict[tuple[str, int], Connection] = {}
         self._on_connection_callbacks: list[Callable[[Connection], None]] = []
+        self._on_packet_received_callbacks: list[Callable[[bytes, tuple[str, int]], None]] = []
+        self._on_packet_sent_callbacks: list[Callable[[bytes, tuple[str, int]], None]] = []
         self._closed = asyncio.Event()
 
     @property
@@ -58,6 +60,11 @@ class Server:
         if self._transport is None:
             return self._port
         return get_bound_port(self._transport)
+
+    @property
+    def connections(self) -> tuple[Connection, ...]:
+        """現在保持している接続の一覧。"""
+        return tuple(self._connections.values())
 
     async def start(self) -> None:
         """UDP ソケットをバインドして待ち受けを開始する。"""
@@ -89,6 +96,14 @@ class Server:
         """接続確立時のコールバックを登録する。"""
         self._on_connection_callbacks.append(callback)
 
+    def on_packet_received(self, callback: Callable[[bytes, tuple[str, int]], None]) -> None:
+        """受信した SCTP パケットの生バイト列と送信元アドレスを受け取るコールバックを登録する。"""
+        self._on_packet_received_callbacks.append(callback)
+
+    def on_packet_sent(self, callback: Callable[[bytes, tuple[str, int]], None]) -> None:
+        """送信した SCTP パケットの生バイト列と送信先アドレスを受け取るコールバックを登録する。"""
+        self._on_packet_sent_callbacks.append(callback)
+
     async def __aenter__(self) -> Self:
         await self.start()
         return self
@@ -98,6 +113,8 @@ class Server:
 
     def _receive_datagram(self, data: bytes, addr: tuple[str, int]) -> None:
         """UDP で受信したパケットを、ピアに対応する接続へ入力する。"""
+        for callback in self._on_packet_received_callbacks:
+            callback(data, addr)
         connection = self._connections.get(addr)
         if connection is None:
             connection = self._create_connection(addr)
@@ -114,6 +131,13 @@ class Server:
             options = Options(local_port=self.port, remote_port=addr[1])
         socket = Socket(f"server {self._host}:{self.port}", options)
         connection = Connection(socket, self._transport, addr)
+
+        def on_packet_sent(data: bytes) -> None:
+            """Connection が送信したパケットをサーバー全体のコールバックへ流す。"""
+            for callback in self._on_packet_sent_callbacks:
+                callback(data, addr)
+
+        connection.on_packet_sent(on_packet_sent)
         connection.on_connected(lambda: self._notify_connection(connection))
         # 閉じた接続はピアのアドレスごと破棄する
         connection.on_closed(lambda: self._remove_connection(addr))

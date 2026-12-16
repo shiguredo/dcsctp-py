@@ -16,13 +16,13 @@ dependencies = []
 [dependency-groups]
 # ruff / ty は prek.toml のフックが自前で用意するため、ここには含めない
 dev = [
-  "maturin>=1.14.1,<2.0",
+  "maturin>=1.16.0,<2.0",
   "pytest",
 ]
 
 [build-system]
 # maturin 1.14+ で --generate-stubs / generate-stubs に対応している
-requires = ["maturin>=1.14.1,<2.0"]
+requires = ["maturin>=1.16.0,<2.0"]
 build-backend = "maturin"
 
 [tool.maturin]

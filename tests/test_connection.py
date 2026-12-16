@@ -5,6 +5,7 @@
 """
 
 import asyncio
+import socket
 
 import dcsctp
 import pytest
@@ -142,5 +143,35 @@ def test_abort() -> None:
             client.abort()
             assert not client.is_connected
             assert client.state == dcsctp.SocketState.Closed
+
+    asyncio.run(main())
+
+
+def test_send_raw_packet() -> None:
+    """Connection.send_raw_packet が SCTP ソケットを介さずに生データを送ること。"""
+
+    async def main() -> None:
+        loop = asyncio.get_running_loop()
+        peer_socket = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        peer_socket.bind(("127.0.0.1", 0))
+        peer_socket.setblocking(False)
+        peer_port = peer_socket.getsockname()[1]
+        local_transport, _ = await loop.create_datagram_endpoint(
+            asyncio.DatagramProtocol, local_addr=("127.0.0.1", 0)
+        )
+        try:
+            socket_ = dcsctp.Socket("raw-sender")
+            connection = dcsctp.Connection(socket_, local_transport, ("127.0.0.1", peer_port))
+            sent_packets: list[bytes] = []
+            connection.on_packet_sent(sent_packets.append)
+
+            connection.send_raw_packet(b"\x01\x02\x03")
+            data, _ = await asyncio.wait_for(loop.sock_recvfrom(peer_socket, 65535), 1.0)
+            # ソケットの状態を経由せず、そのままのバイト列が届く
+            assert data == b"\x01\x02\x03"
+            assert sent_packets == [b"\x01\x02\x03"]
+        finally:
+            local_transport.close()
+            peer_socket.close()
 
     asyncio.run(main())

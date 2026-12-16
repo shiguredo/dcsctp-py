@@ -6,10 +6,18 @@ Sans I/O な `dcsctp.Socket` を UDP トランスポート上で駆動し、
 
 import asyncio
 import socket
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator, Callable, Sequence
 from typing import Self
 
-from dcsctp._core import Message, Metrics, Options, Socket, SocketEvent, SocketState
+from dcsctp._core import (
+    BatchSendError,
+    Message,
+    Metrics,
+    Options,
+    Socket,
+    SocketEvent,
+    SocketState,
+)
 from dcsctp._udp import DatagramProtocol, get_bound_port, normalize_address
 from dcsctp.connection import Connection
 from dcsctp.exceptions import ConnectError, DcSctpError
@@ -65,11 +73,18 @@ class Client:
         self._on_closed_callbacks: list[Callable[[], None]] = []
         self._on_error_callbacks: list[Callable[[SocketEvent], None]] = []
         self._on_event_callbacks: list[Callable[[SocketEvent], None]] = []
+        self._on_packet_received_callbacks: list[Callable[[bytes], None]] = []
+        self._on_packet_sent_callbacks: list[Callable[[bytes], None]] = []
 
     @property
     def peer_address(self) -> tuple[str, int]:
         """接続先の (host, port)。"""
         return (self._host, self._port)
+
+    @property
+    def connection(self) -> Connection | None:
+        """接続に使っている `Connection`。未接続の場合は None。"""
+        return self._connection
 
     @property
     def is_connected(self) -> bool:
@@ -121,10 +136,11 @@ class Client:
 
         sctp_socket = Socket(f"client {self._host}:{self._port}", options)
         sctp_socket.connect()
-        # connect() でキューに積まれた INIT は Connection 生成時の初回ドレインで送信される
         connection = Connection(sctp_socket, transport, remote_address)
         self._connection = connection
         self._install_callbacks(connection)
+        # コールバックを登録してから drive() を呼び、INIT から生パケットで観測できるようにする
+        connection.drive()
 
         try:
             await connection.wait_connected(
@@ -150,6 +166,24 @@ class Client:
             stream_id,
             ppid,
             payload,
+            unordered=unordered,
+            lifetime_ms=lifetime_ms,
+            max_retransmissions=max_retransmissions,
+            lifecycle_id=lifecycle_id,
+        )
+
+    async def send_many(
+        self,
+        messages: Sequence[Message],
+        *,
+        unordered: bool = False,
+        lifetime_ms: int | None = None,
+        max_retransmissions: int | None = None,
+        lifecycle_id: int | None = None,
+    ) -> list[BatchSendError]:
+        """複数メッセージを一括して送信する。"""
+        return await self._require_connection().send_many(
+            messages,
             unordered=unordered,
             lifetime_ms=lifetime_ms,
             max_retransmissions=max_retransmissions,
@@ -206,6 +240,22 @@ class Client:
         if self._connection is not None:
             self._connection.on_event(callback)
 
+    def on_packet_received(self, callback: Callable[[bytes], None]) -> None:
+        """受信した SCTP パケットの生バイト列を受け取るコールバックを登録する。"""
+        self._on_packet_received_callbacks.append(callback)
+        if self._connection is not None:
+            self._connection.on_packet_received(callback)
+
+    def on_packet_sent(self, callback: Callable[[bytes], None]) -> None:
+        """送信した SCTP パケットの生バイト列を受け取るコールバックを登録する。"""
+        self._on_packet_sent_callbacks.append(callback)
+        if self._connection is not None:
+            self._connection.on_packet_sent(callback)
+
+    def send_raw_packet(self, data: bytes) -> None:
+        """SCTP ソケットを介さずにピアへ生のパケットを送信する。"""
+        self._require_connection().send_raw_packet(data)
+
     def __aiter__(self) -> AsyncIterator[Message]:
         return self._require_connection().__aiter__()
 
@@ -233,6 +283,10 @@ class Client:
             connection.on_error(callback)
         for callback in self._on_event_callbacks:
             connection.on_event(callback)
+        for callback in self._on_packet_received_callbacks:
+            connection.on_packet_received(callback)
+        for callback in self._on_packet_sent_callbacks:
+            connection.on_packet_sent(callback)
 
     def _require_connection(self) -> Connection:
         """接続済みの `Connection` を返す。"""

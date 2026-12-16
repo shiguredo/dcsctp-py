@@ -64,6 +64,46 @@ for _ in range(10):
 client.send(dcsctp.Message(stream_id=1, ppid=53, payload=b"hello"))
 ```
 
+## 低レベル API
+
+テスト用途に合わせて、dcsctp の低レベル API と内部状態を Python から直接扱えるようにしています。
+
+### Sans I/O ソケット
+
+`dcsctp.Socket` は dcsctp の `DcSctpSocket` が提供する操作をすべて公開します。仮想時刻の進行 (`advance_time` / `poll_timeout`)、任意の SCTP パケットの入力 (`handle_input`)、送信パケットの取得 (`poll_event`)、メトリクス (`get_metrics`)、オプション (`options`) を利用できます。
+
+`send_many` は複数メッセージをまとめて送信します。失敗したメッセージがある場合は、添字、`SendErrorKind`、エラーメッセージを持つ `BatchSendError` の一覧を返します。失敗があっても成功したメッセージは送信キューへ積まれます。
+
+### ハンドオーバー状態
+
+`get_handover_state_and_close()` が返す `HandoverState` は、dcsctp の内部状態を入れ子の型で公開します。`capabilities`、`tx`、`rx` を通じて、交渉済みケイパビリティ、送信ストリーム、送信待ちメッセージ (`tx.queued_messages`)、再送待ちチャンク (`tx.outstanding_data`)、受信ストリームの状態を参照できます。
+
+入れ子のオブジェクトはそのまま変更でき、変更した `HandoverState` を `restore_from_state()` へ渡せます。たとえば `state.tx.cwnd` を書き換えると、復元後のソケットの輻輳ウィンドウを変更できます。
+
+`get_handover_readiness()` が返す `HandoverReadiness` は、`READY` や `RETRANSMISSION_QUEUE_OUTSTANDING_DATA` などの定数と `contains()` を提供します。
+
+### asyncio API からの低レベル操作
+
+asyncio API からも内部の Sans I/O ソケットへ到達できます。
+
+- `Client.connection` で接続に使っている `Connection` を取得する
+- `Connection.socket` で内部の `dcsctp.Socket` を取得する
+- `Server.connections` でサーバーが保持している `Connection` の一覧を取得する
+- `Connection.drive()` で、低レベル操作で生成されたイベントやタイマーを処理する
+
+```python
+connection = client.connection
+assert connection is not None
+connection.socket.send(dcsctp.Message(stream_id=1, ppid=53, payload=b"hello"))
+connection.drive()
+```
+
+送受信する SCTP パケットの生バイト列は `Connection.on_packet_sent()` と `Connection.on_packet_received()` で観測できます。`Connection.send_raw_packet()` は SCTP ソケットの状態を変えずに任意のバイト列をピアへ送ります。`Client` にもパケットコールバックと `send_raw_packet()` があります。`Server.on_packet_received()` と `Server.on_packet_sent()` は送信元 / 送信先のアドレスも受け取ります。
+
+### パケットコーデック
+
+`dcsctp.Packet`、`Chunk`、`Parameter`、`ErrorCause` を使うと、SCTP パケットをバイトレベルで組み立てて解析できます。`Socket.handle_input()` へ注入すれば、dcsctp のパーサーや状態機械へ任意のパケットを入力できます。
+
 ## 開発
 
 ```bash

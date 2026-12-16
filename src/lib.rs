@@ -7,7 +7,7 @@
 use std::sync::Once;
 use std::time::Duration;
 
-use dcsctp::api::handover::{HandoverReadiness, HandoverSocketState, SocketHandoverState};
+use bytes::Bytes;
 use dcsctp::api::{
     DcSctpSocket as DcSctpSocketTrait, ErrorKind, HandoverError, Message, Metrics, Options, PpId,
     SctpImplementation, SendError, SendOptions, SocketEvent, SocketState, SocketTime, StreamId,
@@ -15,6 +15,10 @@ use dcsctp::api::{
 use pyo3::exceptions::PyRuntimeError;
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
+
+mod handover;
+
+use crate::handover::{PyHandoverReadiness, PyHandoverState};
 
 /// Rust の log クレート出力を Python logging へ橋渡しする初期化を一度だけ行う。
 ///
@@ -27,7 +31,7 @@ fn ensure_logging() {
     });
 }
 
-#[pyclass(name = "SocketState", eq, eq_int, skip_from_py_object)]
+#[pyclass(name = "SocketState", eq, eq_int)]
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum PySocketState {
     Closed,
@@ -47,7 +51,7 @@ impl From<SocketState> for PySocketState {
     }
 }
 
-#[pyclass(name = "ErrorKind", eq, eq_int, skip_from_py_object)]
+#[pyclass(name = "ErrorKind", eq, eq_int)]
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum PyErrorKind {
     NoError,
@@ -74,6 +78,48 @@ impl From<ErrorKind> for PyErrorKind {
             ErrorKind::ResourceExhaustion => PyErrorKind::ResourceExhaustion,
             ErrorKind::UnsupportedOperation => PyErrorKind::UnsupportedOperation,
         }
+    }
+}
+
+/// 送信エラーの種別。
+#[pyclass(name = "SendErrorKind", eq, eq_int)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PySendErrorKind {
+    EmptyPayload,
+    MessageTooLarge,
+    ResourceExhaustion,
+    ShuttingDown,
+}
+
+impl From<&SendError> for PySendErrorKind {
+    fn from(error: &SendError) -> Self {
+        match error {
+            SendError::EmptyPayload => PySendErrorKind::EmptyPayload,
+            SendError::MessageTooLarge { .. } => PySendErrorKind::MessageTooLarge,
+            SendError::ResourceExhaustion => PySendErrorKind::ResourceExhaustion,
+            SendError::ShuttingDown => PySendErrorKind::ShuttingDown,
+        }
+    }
+}
+
+/// 一括送信で失敗したメッセージの情報。
+#[pyclass(name = "BatchSendError")]
+pub(crate) struct PyBatchSendError {
+    #[pyo3(get)]
+    index: usize,
+    #[pyo3(get)]
+    kind: PySendErrorKind,
+    #[pyo3(get)]
+    message: String,
+}
+
+#[pymethods]
+impl PyBatchSendError {
+    fn __repr__(&self) -> String {
+        format!(
+            "BatchSendError(index={}, kind={:?}, message={:?})",
+            self.index, self.kind, self.message
+        )
     }
 }
 
@@ -111,7 +157,11 @@ impl PyMessage {
 
 impl From<PyMessage> for Message {
     fn from(msg: PyMessage) -> Self {
-        Message::new(StreamId(msg.stream_id), PpId(msg.ppid), msg.payload)
+        Message::new(
+            StreamId(msg.stream_id),
+            PpId(msg.ppid),
+            Bytes::from(msg.payload),
+        )
     }
 }
 
@@ -120,7 +170,7 @@ impl From<Message> for PyMessage {
         PyMessage {
             stream_id: msg.stream_id.0,
             ppid: msg.ppid.0,
-            payload: msg.payload,
+            payload: msg.payload.to_vec(),
         }
     }
 }
@@ -191,7 +241,7 @@ impl From<SocketEvent> for PySocketEvent {
         match event {
             SocketEvent::SendPacket(data) => PySocketEvent {
                 kind: "send_packet".to_string(),
-                data: Some(data),
+                data: Some(data.to_vec()),
                 error_kind: None,
                 message: None,
                 stream_id: None,
@@ -337,7 +387,7 @@ impl From<SocketEvent> for PySocketEvent {
     }
 }
 
-#[pyclass(name = "SctpImplementation", eq, eq_int, skip_from_py_object)]
+#[pyclass(name = "SctpImplementation", eq, eq_int)]
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum PySctpImplementation {
     Unknown,
@@ -490,6 +540,9 @@ pub(crate) struct PyOptions {
     // RFC 9653 の zero checksum で使う代替誤り検出方式 (0 = なし、1 = DTLS)
     #[pyo3(get, set)]
     zero_checksum_alternate_error_detection_method: u32,
+    // 未確認データが残っていてもハンドオーバーを許可する (dcsctp 0.1.16 以降)
+    #[pyo3(get, set)]
+    enable_handover_with_outstanding_data: bool,
 }
 
 #[pymethods]
@@ -569,6 +622,9 @@ impl PyOptions {
                     "zero_checksum_alternate_error_detection_method" => {
                         opts.zero_checksum_alternate_error_detection_method = value.extract()?
                     }
+                    "enable_handover_with_outstanding_data" => {
+                        opts.enable_handover_with_outstanding_data = value.extract()?
+                    }
                     _ => return Err(PyValueError::new_err(format!("unknown option: {key}"))),
                 }
             }
@@ -621,6 +677,7 @@ impl PyOptions {
             zero_checksum_alternate_error_detection_method: opts
                 .zero_checksum_alternate_error_detection_method
                 .0,
+            enable_handover_with_outstanding_data: opts.enable_handover_with_outstanding_data,
         }
     }
 
@@ -667,6 +724,7 @@ impl PyOptions {
                 dcsctp::api::ZeroChecksumAlternateErrorDetectionMethod(
                     self.zero_checksum_alternate_error_detection_method,
                 ),
+            enable_handover_with_outstanding_data: self.enable_handover_with_outstanding_data,
         }
     }
 }
@@ -675,135 +733,6 @@ impl PyOptions {
 #[pyclass(unsendable)]
 pub(crate) struct Socket {
     inner: Box<dyn DcSctpSocketTrait>,
-}
-
-/// ハンドオーバーの可否と、その理由をビットマスクで保持する。
-#[pyclass(name = "HandoverReadiness", eq, skip_from_py_object)]
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) struct PyHandoverReadiness {
-    #[pyo3(get)]
-    bits: u32,
-}
-
-#[pymethods]
-impl PyHandoverReadiness {
-    /// 即時にハンドオーバーできるかどうかを返す。
-    fn is_ready(&self) -> bool {
-        HandoverReadiness(self.bits).is_ready()
-    }
-
-    /// ハンドオーバーできない理由を文字列の一覧で返す。
-    fn reasons(&self) -> Vec<String> {
-        HandoverReadiness(self.bits)
-            .to_string()
-            .split(',')
-            .filter(|reason| !reason.is_empty())
-            .map(String::from)
-            .collect()
-    }
-
-    fn __repr__(&self) -> String {
-        format!(
-            "HandoverReadiness(bits=0x{:x}, reasons={:?})",
-            self.bits,
-            self.reasons()
-        )
-    }
-}
-
-/// ハンドオーバー用のソケット状態スナップショット (dcsctp では不透明な値)。
-#[pyclass(name = "HandoverState", frozen)]
-pub(crate) struct PyHandoverState {
-    inner: SocketHandoverState,
-}
-
-#[pymethods]
-impl PyHandoverState {
-    /// 接続済みの状態を復元するスナップショットかどうかを返す。
-    #[getter]
-    fn is_connected(&self) -> bool {
-        matches!(self.inner.socket_state, HandoverSocketState::Connected)
-    }
-
-    #[getter]
-    fn my_verification_tag(&self) -> u32 {
-        self.inner.my_verification_tag
-    }
-
-    #[getter]
-    fn peer_verification_tag(&self) -> u32 {
-        self.inner.peer_verification_tag
-    }
-
-    #[getter]
-    fn my_initial_tsn(&self) -> u32 {
-        self.inner.my_initial_tsn
-    }
-
-    #[getter]
-    fn peer_initial_tsn(&self) -> u32 {
-        self.inner.peer_initial_tsn
-    }
-
-    #[getter]
-    fn next_tsn(&self) -> u32 {
-        self.inner.tx.next_tsn
-    }
-
-    #[getter]
-    fn cwnd(&self) -> u32 {
-        self.inner.tx.cwnd
-    }
-
-    #[getter]
-    fn rwnd(&self) -> u32 {
-        // dcsctp 0.1.15 では a_rwnd という名前 (0.1.16 以降で rwnd に改名される)
-        self.inner.tx.a_rwnd
-    }
-
-    #[getter]
-    fn ssthresh(&self) -> u32 {
-        self.inner.tx.ssthresh
-    }
-
-    #[getter]
-    fn uses_partial_reliability(&self) -> bool {
-        self.inner.capabilities.partial_reliability
-    }
-
-    #[getter]
-    fn uses_message_interleaving(&self) -> bool {
-        self.inner.capabilities.message_interleaving
-    }
-
-    #[getter]
-    fn supports_reconfig(&self) -> bool {
-        self.inner.capabilities.reconfig
-    }
-
-    #[getter]
-    fn uses_zero_checksum(&self) -> bool {
-        self.inner.capabilities.zero_checksum
-    }
-
-    #[getter]
-    fn negotiated_maximum_incoming_streams(&self) -> u16 {
-        self.inner.capabilities.negotiated_maximum_incoming_streams
-    }
-
-    #[getter]
-    fn negotiated_maximum_outgoing_streams(&self) -> u16 {
-        self.inner.capabilities.negotiated_maximum_outgoing_streams
-    }
-
-    fn __repr__(&self) -> String {
-        format!(
-            "HandoverState(is_connected={}, my_verification_tag=0x{:08x}, peer_verification_tag=0x{:08x})",
-            self.is_connected(),
-            self.inner.my_verification_tag,
-            self.inner.peer_verification_tag,
-        )
-    }
 }
 
 #[pymethods]
@@ -827,7 +756,7 @@ impl Socket {
     }
 
     fn handle_input(&mut self, packet: &[u8]) {
-        self.inner.handle_input(packet);
+        self.inner.handle_input(Bytes::copy_from_slice(packet));
     }
 
     fn advance_time(&mut self, millis: u64) {
@@ -891,6 +820,35 @@ impl Socket {
         })
     }
 
+    /// 複数のメッセージを一括して送信する。
+    ///
+    /// 失敗したメッセージがある場合も残りのメッセージは送信キューへ積まれ、
+    /// 失敗したメッセージの添字と種別を一覧で返す。
+    #[pyo3(signature = (messages, send_options=None))]
+    fn send_many(
+        &mut self,
+        messages: Vec<PyMessage>,
+        send_options: Option<PySendOptions>,
+    ) -> Vec<PyBatchSendError> {
+        let opts = send_options
+            .as_ref()
+            .map(SendOptions::from)
+            .unwrap_or_default();
+        let messages = messages.into_iter().map(Message::from).collect();
+        match self.inner.send_many(messages, &opts) {
+            Ok(()) => Vec::new(),
+            Err(errors) => errors
+                .0
+                .into_iter()
+                .map(|(index, error)| PyBatchSendError {
+                    index,
+                    kind: (&error).into(),
+                    message: error.to_string(),
+                })
+                .collect(),
+        }
+    }
+
     fn reset_streams(&mut self, outgoing_streams: Vec<u16>) -> PyResult<()> {
         let streams: Vec<StreamId> = outgoing_streams.into_iter().map(StreamId).collect();
         self.inner
@@ -921,26 +879,23 @@ impl Socket {
     }
 
     fn get_handover_readiness(&self) -> PyHandoverReadiness {
-        PyHandoverReadiness {
-            bits: self.inner.get_handover_readiness().0,
-        }
+        PyHandoverReadiness::from_rust(self.inner.get_handover_readiness())
     }
 
-    fn get_handover_state_and_close(&mut self) -> PyResult<PyHandoverState> {
-        self.inner
-            .get_handover_state_and_close()
-            .map(|state| PyHandoverState { inner: state })
-            .map_err(|error| {
-                let message = error.to_string();
-                PyRuntimeError::new_err(match error {
-                    HandoverError::NotReady(readiness) => format!("{message} ({readiness})"),
-                })
+    fn get_handover_state_and_close(&mut self, py: Python<'_>) -> PyResult<PyHandoverState> {
+        let state = self.inner.get_handover_state_and_close().map_err(|error| {
+            let message = error.to_string();
+            PyRuntimeError::new_err(match error {
+                HandoverError::NotReady(readiness) => format!("{message} ({readiness})"),
             })
+        })?;
+        PyHandoverState::from_rust(py, &state)
     }
 
-    fn restore_from_state(&mut self, state: &PyHandoverState) -> PyResult<()> {
+    fn restore_from_state(&mut self, py: Python<'_>, state: &PyHandoverState) -> PyResult<()> {
+        let state = state.to_rust(py)?;
         self.inner
-            .restore_from_state(&state.inner)
+            .restore_from_state(&state)
             .map_err(|error| PyRuntimeError::new_err(error.to_string()))
     }
 }
@@ -958,8 +913,15 @@ pub(crate) fn version() -> &'static str {
 #[pymodule(gil_used = false, name = "_core")]
 mod _core {
     #[pymodule_export]
+    use crate::handover::{
+        PyHandoverCapabilities, PyHandoverOrderedStream, PyHandoverOutgoingStream,
+        PyHandoverOutstandingData, PyHandoverReadiness, PyHandoverReceive, PyHandoverSocketState,
+        PyHandoverState, PyHandoverStreamMessage, PyHandoverTransmission,
+        PyHandoverUnorderedStream,
+    };
+    #[pymodule_export]
     use crate::{
-        version, PyErrorKind, PyHandoverReadiness, PyHandoverState, PyMessage, PyMetrics,
-        PyOptions, PySctpImplementation, PySendOptions, PySocketEvent, PySocketState, Socket,
+        version, PyBatchSendError, PyErrorKind, PyMessage, PyMetrics, PyOptions,
+        PySctpImplementation, PySendErrorKind, PySendOptions, PySocketEvent, PySocketState, Socket,
     };
 }

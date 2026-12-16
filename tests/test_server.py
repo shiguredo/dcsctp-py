@@ -27,6 +27,41 @@ def test_server_accepts_connection() -> None:
     asyncio.run(main())
 
 
+def test_server_packet_callbacks() -> None:
+    """Server のパケットコールバックでハンドシェイクを含む生パケットを観測できること。"""
+
+    async def main() -> None:
+        received: list[tuple[bytes, tuple[str, int]]] = []
+        sent: list[tuple[bytes, tuple[str, int]]] = []
+        server = dcsctp.Server("127.0.0.1", 0)
+        server.on_packet_received(lambda data, addr: received.append((data, addr)))
+        server.on_packet_sent(lambda data, addr: sent.append((data, addr)))
+        async with server:
+            queue: asyncio.Queue[dcsctp.Connection] = asyncio.Queue()
+            server.on_connection(queue.put_nowait)
+
+            async with dcsctp.Client("127.0.0.1", server.port) as client:
+                connection = await asyncio.wait_for(queue.get(), 5.0)
+                await client.send(stream_id=1, ppid=53, payload=b"hello")
+                message = await connection.recv(timeout=5.0)
+                assert message.payload == b"hello"
+
+        # ハンドシェイクの INIT と INIT-ACK も生パケットとして観測できる
+        assert any(
+            isinstance(dcsctp.Packet.parse(data).chunks[0], dcsctp.InitChunk)
+            for data, _ in received
+        )
+        assert any(
+            isinstance(dcsctp.Packet.parse(data).chunks[0], dcsctp.InitAckChunk) for data, _ in sent
+        )
+        # サーバーが観測した送信元と送信先は同じクライアントの UDP アドレスである
+        client_addresses = {address for _, address in received}
+        assert len(client_addresses) == 1
+        assert {address for _, address in sent} == client_addresses
+
+    asyncio.run(main())
+
+
 def test_server_handles_multiple_clients() -> None:
     """複数クライアントを別々の Connection として扱えること。"""
 

@@ -9,9 +9,11 @@ crate-type = ["cdylib"]
 name = "_core"
 
 [dependencies]
+# dcsctp の API が受け渡すバイト列 (bytes::Bytes) を扱うため
+bytes = "1.12"
 # SCTP (Data Channel 向け) 実装本体
 dcsctp = "0.1"
 # Python バインディング。experimental-inspect で .pyi 自動生成用の introspect データを埋め込む
-pyo3 = { version = "0.29", features = ["experimental-inspect", "extension-module"] }
+pyo3 = { version = "0.30", features = ["experimental-inspect", "extension-module"] }
 # Rust の log 出力を Python logging に橋渡しする
 pyo3-log = "0.13"

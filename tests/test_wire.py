@@ -554,6 +554,79 @@ def test_handover_readiness_with_outstanding_data() -> None:
         client.get_handover_state_and_close()
 
 
+def test_handover_with_outstanding_data() -> None:
+    """未確認データを許可したハンドオーバーで、残ったデータが引き継がれること。"""
+    # 未確認データがあってもハンドオーバーできるようオプションを有効にする
+    options = dcsctp.Options(enable_handover_with_outstanding_data=True)
+    client, server, _ = _connect_pair(options)
+
+    # 相手に届かないメッセージを送って未確認データを作る
+    client.send(dcsctp.Message(stream_id=1, ppid=53, payload=b"outstanding"))
+    _drain(client)
+
+    # 未確認データが残っていても、オプションを有効にするとハンドオーバーできる
+    readiness = client.get_handover_readiness()
+    assert readiness.is_ready()
+    assert readiness.reasons() == []
+
+    # 未確認データを含む状態を取得し、元のソケットは閉じる
+    state = client.get_handover_state_and_close()
+
+    # 未確認データを含む状態を新しいソケットへ復元する
+    restored = dcsctp.Socket("restored", options)
+    restored.restore_from_state(state)
+
+    # 新しいソケットは未確認データを再送し、相手に届く
+    _drain(restored, server)
+    _drain(server, restored)
+    message = server.get_next_message()
+    assert message is not None
+    assert message.payload == b"outstanding"
+
+
+def test_handover_state_exposes_internal_state() -> None:
+    """ハンドオーバー状態から送信・再送・受信の内部状態を参照し、変更して復元できること。"""
+    options = dcsctp.Options(enable_handover_with_outstanding_data=True, mtu=1200)
+    client, server, _ = _connect_pair(options)
+
+    # 受信状態も確認できるよう、サーバーから先に 1 件メッセージを届ける
+    server.send(dcsctp.Message(stream_id=9, ppid=53, payload=b"received"))
+    _drain(server, client)
+    _drain(client, server)
+    assert client.get_next_message() is not None
+
+    # cwnd を超えるメッセージを送り、再送キューと送信キューの両方にデータを残す
+    payload = bytes(range(256)) * 200
+    client.send(dcsctp.Message(stream_id=1, ppid=53, payload=payload))
+    _drain(client)
+
+    state = client.get_handover_state_and_close()
+
+    # 接続時の基本情報と受信状態が参照できる
+    assert state.is_connected
+    assert state.socket_state == dcsctp.HandoverSocketState.Connected
+    assert state.tx.next_tsn > state.my_initial_tsn
+    assert state.capabilities.partial_reliability is True
+    assert state.rx.seen_packet is True
+    assert state.rx.last_cumulative_acked_tsn >= state.peer_initial_tsn
+
+    # 送信ストリーム・再送待ちチャンク・送信待ちメッセージが参照できる
+    assert [stream.id for stream in state.tx.streams] == [1]
+    assert len(state.tx.outstanding_data) > 0
+    assert len(state.tx.queued_messages) > 0
+    assert state.tx.queued_messages[0].stream_id == 1
+    assert state.tx.queued_messages[0].payload == payload
+    assert state.tx.queued_messages[0].remaining_offset > 0
+
+    # 入れ子の送信状態を変更した内容で復元できる
+    state.tx.cwnd = 54321
+    restored = dcsctp.Socket("restored", options)
+    restored.restore_from_state(state)
+    metrics = restored.get_metrics()
+    assert metrics is not None
+    assert metrics.cwnd_bytes == 54321
+
+
 def test_restore_from_state_requires_closed_socket() -> None:
     """接続中ソケットへの状態復元は失敗すること。"""
     client, _, _ = _connect_pair()

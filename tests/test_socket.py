@@ -20,6 +20,14 @@ def _pump(sock: dcsctp.Socket, peer: dcsctp.Socket) -> list[dcsctp.SocketEvent]:
     return events
 
 
+def _connect(client: dcsctp.Socket, server: dcsctp.Socket) -> None:
+    """2 ソケット間でハンドシェイクを完了させる。"""
+    client.connect()
+    for _ in range(10):
+        _pump(client, server)
+        _pump(server, client)
+
+
 def test_version() -> None:
     """バージョン文字列が取得できること。"""
     version = dcsctp.version()
@@ -95,6 +103,8 @@ def test_options_defaults() -> None:
     # dcsctp 0.1.15 で追加された設定のデフォルト値
     assert opts.immediate_sack_under_cwnd_mtus == 10
     assert opts.zero_checksum_alternate_error_detection_method == 0
+    # dcsctp 0.1.16 で追加された設定のデフォルト値
+    assert opts.enable_handover_with_outstanding_data is False
 
 
 def test_options_custom() -> None:
@@ -111,6 +121,64 @@ def test_send_empty_payload_raises() -> None:
     msg = dcsctp.Message(stream_id=0, ppid=0, payload=b"")
     with pytest.raises(ValueError, match="empty"):
         sock.send(msg)
+
+
+def test_send_many() -> None:
+    """send_many で複数メッセージをまとめて送信できること。"""
+    client = dcsctp.Socket("client")
+    server = dcsctp.Socket("server")
+    _connect(client, server)
+
+    errors = client.send_many(
+        [
+            dcsctp.Message(stream_id=1, ppid=53, payload=b"first"),
+            dcsctp.Message(stream_id=1, ppid=53, payload=b"second"),
+        ]
+    )
+    assert errors == []
+
+    for _ in range(10):
+        _pump(client, server)
+        _pump(server, client)
+
+    received = []
+    while (message := server.get_next_message()) is not None:
+        received.append((message.stream_id, message.ppid, message.payload))
+    assert received == [
+        (1, 53, b"first"),
+        (1, 53, b"second"),
+    ]
+
+
+def test_send_many_returns_errors() -> None:
+    """send_many は失敗したメッセージの添字と種別を返し、成功分は送信すること。"""
+    options = dcsctp.Options(max_message_size=16)
+    client = dcsctp.Socket("client", options)
+    server = dcsctp.Socket("server", options)
+    _connect(client, server)
+
+    errors = client.send_many(
+        [
+            dcsctp.Message(stream_id=1, ppid=53, payload=b"valid"),
+            dcsctp.Message(stream_id=1, ppid=53, payload=b""),
+            dcsctp.Message(stream_id=1, ppid=53, payload=b"x" * 17),
+        ]
+    )
+    assert [(error.index, error.kind) for error in errors] == [
+        (1, dcsctp.SendErrorKind.EmptyPayload),
+        (2, dcsctp.SendErrorKind.MessageTooLarge),
+    ]
+    # 失敗理由がメッセージ文字列にも入る
+    assert "cannot be empty" in errors[0].message
+    assert "exceeds configured max_message_size" in errors[1].message
+
+    # 失敗があっても成功したメッセージは送信される
+    for _ in range(10):
+        _pump(client, server)
+        _pump(server, client)
+    message = server.get_next_message()
+    assert message is not None
+    assert message.payload == b"valid"
 
 
 def test_shutdown() -> None:

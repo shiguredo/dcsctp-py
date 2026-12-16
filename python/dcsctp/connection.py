@@ -6,10 +6,19 @@
 """
 
 import asyncio
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from typing import Self
 
-from dcsctp._core import Message, Metrics, Options, SendOptions, Socket, SocketEvent, SocketState
+from dcsctp._core import (
+    BatchSendError,
+    Message,
+    Metrics,
+    Options,
+    SendOptions,
+    Socket,
+    SocketEvent,
+    SocketState,
+)
 from dcsctp.exceptions import ConnectError, ConnectionClosedError
 
 __all__ = ["Connection"]
@@ -41,7 +50,8 @@ class Connection:
     ) -> None:
         """接続ハンドルを初期化する。
 
-        イベントループ上で呼ぶこと。
+        イベントループ上で呼ぶこと。ソケットに保留中のイベントがある場合は、
+        初期化後に `drive()` を呼んで処理すること。
 
         Args:
             socket: このアソシエーションを処理する Sans I/O ソケット
@@ -62,13 +72,22 @@ class Connection:
         self._on_closed_callbacks: list[Callable[[], None]] = []
         self._on_error_callbacks: list[Callable[[SocketEvent], None]] = []
         self._on_event_callbacks: list[Callable[[SocketEvent], None]] = []
-        # 生成前にキューへ積まれたイベント (INIT の送信など) をここで処理する
-        self._drain()
+        self._on_packet_received_callbacks: list[Callable[[bytes], None]] = []
+        self._on_packet_sent_callbacks: list[Callable[[bytes], None]] = []
 
     @property
     def peer_address(self) -> tuple[str, int]:
         """ピアの (host, port)。"""
         return self._remote_address
+
+    @property
+    def socket(self) -> Socket:
+        """この接続を処理する Sans I/O ソケット。
+
+        テスト用に低レベル API を直接呼ぶための参照である。イベントや
+        タイマーを処理させる必要がある操作の後は `drive()` を呼ぶこと。
+        """
+        return self._socket
 
     @property
     def state(self) -> SocketState:
@@ -110,14 +129,34 @@ class Connection:
         """すべてのソケットイベントを受け取るコールバックを登録する。"""
         self._on_event_callbacks.append(callback)
 
+    def on_packet_received(self, callback: Callable[[bytes], None]) -> None:
+        """受信した SCTP パケットの生バイト列を受け取るコールバックを登録する。"""
+        self._on_packet_received_callbacks.append(callback)
+
+    def on_packet_sent(self, callback: Callable[[bytes], None]) -> None:
+        """送信した SCTP パケットの生バイト列を受け取るコールバックを登録する。"""
+        self._on_packet_sent_callbacks.append(callback)
+
     def handle_input(self, data: bytes) -> None:
         """受信した SCTP パケットを入力してイベントを処理する。
 
         通常は asyncio のトランスポートが呼ぶ。低レイヤーのテストで
         手動入力したい場合にも使える。
         """
+        for callback in self._on_packet_received_callbacks:
+            callback(data)
         self._socket.handle_input(data)
-        self._drain()
+        self.drive()
+
+    def send_raw_packet(self, data: bytes) -> None:
+        """SCTP ソケットを介さずにピアへ生のパケットを送信する。
+
+        テスト用に任意のバイト列を送るための入口である。ソケットの状態は
+        変化しないため、通常の送信には `Socket.send()` を使うこと。
+        """
+        self._transport.sendto(data, self._remote_address)
+        for callback in self._on_packet_sent_callbacks:
+            callback(data)
 
     async def wait_connected(self, timeout: float | None = None) -> None:
         """アソシエーションが確立するまで待つ。
@@ -171,7 +210,41 @@ class Connection:
             lifecycle_id=lifecycle_id,
         )
         self._socket.send(message, send_options)
-        self._drain()
+        self.drive()
+
+    async def send_many(
+        self,
+        messages: Sequence[Message],
+        *,
+        unordered: bool = False,
+        lifetime_ms: int | None = None,
+        max_retransmissions: int | None = None,
+        lifecycle_id: int | None = None,
+    ) -> list[BatchSendError]:
+        """複数メッセージを一括して送信する。
+
+        成功したメッセージは送信キューへ積まれる。失敗したメッセージは
+        添字と種別の一覧として返す。
+
+        Args:
+            messages: 送信するメッセージの列
+            unordered: 順序保証をしない場合は True
+            lifetime_ms: 部分信頼性の生存期間 (ミリ秒)
+            max_retransmissions: 最大再送回数
+            lifecycle_id: ライフサイクル識別子 (0 以外)
+
+        Returns:
+            失敗したメッセージの一覧。すべて成功した場合は空のリスト
+        """
+        send_options = SendOptions(
+            unordered=unordered,
+            lifetime_ms=lifetime_ms,
+            max_retransmissions=max_retransmissions,
+            lifecycle_id=lifecycle_id,
+        )
+        errors = self._socket.send_many(list(messages), send_options)
+        self.drive()
+        return errors
 
     async def recv(self, timeout: float | None = None) -> Message:
         """受信メッセージを 1 件取り出す。
@@ -230,7 +303,7 @@ class Connection:
             return
         # 送信中のデータを送り切って SHUTDOWN を交換する
         self._socket.shutdown()
-        self._drain()
+        self.drive()
         try:
             await asyncio.wait_for(self._closed.wait(), timeout)
         except TimeoutError:
@@ -241,7 +314,7 @@ class Connection:
         if self._closed.is_set():
             return
         self._socket.close()
-        self._drain()
+        self.drive()
         self._mark_closed()
 
     def __aiter__(self) -> Self:
@@ -253,8 +326,12 @@ class Connection:
         except ConnectionClosedError:
             raise StopAsyncIteration from None
 
-    def _drain(self) -> None:
-        """ソケットのイベントと受信メッセージを処理し、タイマーを張り直す。"""
+    def drive(self) -> None:
+        """ソケットのイベントと受信メッセージを処理し、タイマーを張り直す。
+
+        低レベル Socket を直接操作した後にも呼ぶこと。保留中のイベントを
+        処理し、ソケットが生成した送信パケットをトランスポートへ渡す。
+        """
         while (event := self._socket.poll_event()) is not None:
             self._handle_event(event)
         while (message := self._socket.get_next_message()) is not None:
@@ -267,6 +344,8 @@ class Connection:
         """1 個のソケットイベントを処理する。"""
         if event.kind == "send_packet" and event.data is not None:
             self._transport.sendto(event.data, self._remote_address)
+            for callback in self._on_packet_sent_callbacks:
+                callback(event.data)
         elif event.kind == "connected":
             self._connected.set()
             for callback in self._on_connected_callbacks:
@@ -316,7 +395,7 @@ class Connection:
         if self._closed.is_set():
             return
         self._socket.advance_time(self._elapsed_ms())
-        self._drain()
+        self.drive()
 
     def _elapsed_ms(self) -> int:
         """ソケット生成からの経過時間 (ミリ秒) を返す。"""
